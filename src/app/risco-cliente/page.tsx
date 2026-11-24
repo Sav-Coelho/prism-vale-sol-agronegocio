@@ -170,6 +170,7 @@ export default function RiscoCliente() {
       if (data.titulosCaloteResolvido)  parts.push(`${data.titulosCaloteResolvido} resolvidos tardiamente (contam como calote)`)
       if (data.titulosNovos)            parts.push(`${data.titulosNovos} novos em atraso`)
       if (data.titulosMantidos)         parts.push(`${data.titulosMantidos} continuam devendo`)
+      if (data.linhasSomadas)           parts.push(`${data.linhasSomadas} lançamentos somados a um título de mesmo número, parcela e vencimento`)
       if (data.titulosRevertidos)       parts.push(`${data.titulosRevertidos} reabertos`)
       const clientMsg = data.clientesCriados ? ` · ${data.clientesCriados} clientes novos` : ''
       const antigoAvi = data.snapshotAntigo

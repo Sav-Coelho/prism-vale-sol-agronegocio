@@ -74,7 +74,8 @@ Array.from(map.entries()).forEach(([k, v]) => { })
 **Credit / Risco de Cliente**
 - `Unit` — business unit (`name` unique). `Client` — customer registry, `code` (ERP) unique
   = stable dedup key. `Sale` — one receivable title per row: `externalId`
-  (`TITULO::PARCELA::VECTO::FILIAL`), `amount` (= VLR LÍQUIDO owed), `dueDate`, `paidDate`,
+  (`TITULO::PARCELA::VECTO::FILIAL`; report rows sharing the key are summed into one Sale),
+  `amount` (= VLR LÍQUIDO owed), `dueDate`, `paidDate`,
   `paymentStatus` (`PENDING`/`PAID`/`OVERDUE`/`DEFAULTED`), `@@unique([clientId, externalId])`.
 
 **DRE (cash-basis P&L)**

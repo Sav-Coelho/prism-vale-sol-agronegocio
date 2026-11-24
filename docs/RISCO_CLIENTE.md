@@ -52,7 +52,9 @@ paymentStatus, unitId, month, year
 
 - **`externalId`** = `TITULO::PARCELA::VECTO::FILIAL` (montado no import). Inclui data de
   vencimento e filial porque o mesmo número de título pode se repetir entre filiais do
-  mesmo cliente — colisão real observada nos relatórios.
+  mesmo cliente — colisão real observada nos relatórios. Linhas do relatório com a mesma
+  chave viram **um** título com a soma dos valores (em 23/11/2026, três passagens de cartão
+  Mastercard da mesma venda; antes, só a primeira entrava).
 - **`amount`** = **VLR LÍQUIDO** (principal + juros + multa − desconto) = o que o cliente
   efetivamente deve hoje, não o valor de face.
 - **`paymentStatus`** — ciclo de vida do título:

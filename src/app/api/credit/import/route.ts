@@ -8,7 +8,8 @@
  *   • Só no XLSX                   → cria como OVERDUE (título novo em atraso)
  *   • PAID e voltou no XLSX        → reverte pra OVERDUE (reconcilia com o ERP)
  *
- * Chave estável de título: (clientId, externalId="titulo::parcela").
+ * Chave estável de título: (clientId, externalId="titulo::parcela::vecto::filial").
+ * Linhas do XLSX com a mesma chave viram um título só, com a soma dos valores.
  * Chave estável de cliente: code = CÓDIGO do ERP.
  *
  * Implementado como sequência de operações em BATCH (sem transação longa,
@@ -186,6 +187,30 @@ export async function POST(req: Request) {
     }
   })
 
+  // Linhas do XLSX → títulos, pela chave (clientId, extId). O relatório pode trazer mais de
+  // uma linha com a mesma chave: em 23/11/2026, três passagens de cartão Mastercard da mesma
+  // venda (título 261119, parcela 1/1, mesmo vencimento, sem filial). Elas viram UM título
+  // com a soma dos valores. Antes, o createMany guardava só a primeira linha (as outras
+  // ficavam fora da carteira) e, num título já existente, o refresh de valor ficava com a última.
+  type Titulo = { clientId: number; extId: string; r: ParsedReceivable; owed: number; linhas: number }
+  const titulos = new Map<string, Titulo>()
+  let linhasSomadas = 0
+  Array.from(buckets.entries()).forEach(([bKey, b]) => {
+    const clientId = resolveClientId(bKey, b)
+    if (!clientId) return
+    b.items.forEach(r => {
+      const extId = extIdOf(r)
+      // Saldo em aberto = VLR LÍQUIDO (principal + juros + multa − descto) —
+      // o que o cliente efetivamente deve hoje, não o valor de face do título.
+      const owed = r.netAmount || r.amount
+      const t = titulos.get(`${clientId}::${extId}`)
+      if (!t) { titulos.set(`${clientId}::${extId}`, { clientId, extId, r, owed, linhas: 1 }); return }
+      t.owed = Math.round((t.owed + owed) * 100) / 100
+      t.linhas += 1
+      linhasSomadas += 1
+    })
+  })
+
   // Sales novos (não existem no DB) + refresh de amount pra interseção
   type NewSaleData = {
     clientId: number; externalId: string; description: string;
@@ -196,35 +221,27 @@ export async function POST(req: Request) {
   const amountUpdates: Array<{ id: number; amount: number }> = []
   let keptCount = 0
 
-  Array.from(buckets.entries()).forEach(([bKey, b]) => {
-    const clientId = resolveClientId(bKey, b)
-    if (!clientId) return
-    b.items.forEach(r => {
-      const extId = extIdOf(r)
-      const existing = currentByClientExt.get(`${clientId}::${extId}`)
-      // Saldo em aberto = VLR LÍQUIDO (principal + juros + multa − descto) —
-      // o que o cliente efetivamente deve hoje, não o valor de face do título.
-      const owed = r.netAmount || r.amount
-      if (existing) {
-        keptCount += 1
-        // Refresh do valor caso o ERP tenha corrigido o título entre snapshots
-        if (Math.abs(existing.amount - owed) > 0.005) {
-          amountUpdates.push({ id: existing.id, amount: owed })
-        }
-        return
+  Array.from(titulos.values()).forEach(({ clientId, extId, r, owed, linhas }) => {
+    const existing = currentByClientExt.get(`${clientId}::${extId}`)
+    if (existing) {
+      keptCount += 1
+      // Refresh do valor caso o ERP tenha corrigido o título entre snapshots
+      if (Math.abs(existing.amount - owed) > 0.005) {
+        amountUpdates.push({ id: existing.id, amount: owed })
       }
-      const issueDate = r.issueDate ? new Date(r.issueDate) : new Date(r.dueDate)
-      newSales.push({
-        clientId,
-        externalId: extId,
-        description: `Título ${r.titulo}${r.parcela ? ' · ' + r.parcela : ''}`,
-        amount: owed,
-        date: issueDate,
-        dueDate: new Date(r.dueDate),
-        paymentStatus: 'OVERDUE',
-        month: issueDate.getUTCMonth() + 1,
-        year: issueDate.getUTCFullYear(),
-      })
+      return
+    }
+    const issueDate = r.issueDate ? new Date(r.issueDate) : new Date(r.dueDate)
+    newSales.push({
+      clientId,
+      externalId: extId,
+      description: `Título ${r.titulo}${r.parcela ? ' · ' + r.parcela : ''}${linhas > 1 ? ` (${linhas} lançamentos)` : ''}`,
+      amount: owed,
+      date: issueDate,
+      dueDate: new Date(r.dueDate),
+      paymentStatus: 'OVERDUE',
+      month: issueDate.getUTCMonth() + 1,
+      year: issueDate.getUTCFullYear(),
     })
   })
 
@@ -273,6 +290,7 @@ export async function POST(req: Request) {
     titulosCaloteResolvido: markedDefaulted, // sumiram já em calote → DEFAULTED (falha)
     titulosNovos:       created,          // não existiam no DB
     titulosMantidos:    keptCount,        // interseção que continua devendo (chaves únicas)
+    linhasSomadas,                        // linhas do XLSX somadas a outra de mesma chave (mesmo título, parcela, vencimento e filial)
     titulosRevertidos:  reverted,         // PAID/DEFAULTED e voltaram → OVERDUE
     valoresCorrigidos:  amountUpdates.length,
     clientesCriados:    Math.max(0, clientCountAfter - clientCountBefore),
