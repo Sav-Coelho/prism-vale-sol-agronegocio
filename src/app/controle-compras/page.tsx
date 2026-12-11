@@ -3,22 +3,32 @@ import { useEffect, useMemo, useState } from 'react'
 import Shell from '@/components/Shell'
 import { CommercialUploader } from '@/components/CommercialUploader'
 import { MatrizFornecedores } from '@/components/MatrizFornecedores'
+import { ymLabel } from '@/lib/compras'
 import {
   ComposedChart, Bar, Line, BarChart, XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, Legend, Cell,
 } from 'recharts'
 
-type Tab = 'dashboard' | 'pedidos' | 'reposicao' | 'matriz' | 'config'
+type Tab = 'dashboard' | 'historico' | 'pedidos' | 'reposicao' | 'matriz' | 'config'
 interface Comprador { id: number; nome: string; limite: number; setor: string | null; ativo: boolean }
 interface FornecedorReg { id: number; nome: string; ativo: boolean }
 interface Pedido { id: number; comprador: string; fornecedor: string | null; tipo: string | null; categoria: string | null; dataPedido: string; valor: number; parcelas: number; datas?: string[] | null; primeiraDias: number; intervaloDias: number; status: string }
 interface Config { compradores: Comprador[]; categorias: string[]; fornecedores: FornecedorReg[]; settings: Record<string, number>; receitaRef: { ym: string | null; value: number } }
+interface LinhaComprador { nome: string; setor: string | null; limite: number; comprado: number; saldo: number; util: number; status: string }
+// um mês do histórico: a mesma conta dos KPIs do Dashboard, feita para aquele mês
+interface MesHist {
+  ym: string; mes: string; encerrado: boolean
+  limite: number; receitaBase: number; base: { ym: string | null; exato: boolean; modo: string }
+  boletos: number; pedidos: number; comprometido: number; saldo: number; usoLimitePct: number; cmvPct: number
+  compradoTotal: number; compradores: LinhaComprador[]
+}
 interface Analytics {
-  refLabel: string; receitaRef: { ym: string | null; value: number; exato?: boolean; modo?: string }; metaCmvPct: number; limiteCmvMensal: number
+  refYm: string; refLabel: string; receitaRef: { ym: string | null; value: number; exato?: boolean; modo?: string }; metaCmvPct: number; limiteCmvMensal: number
   comprometidoMes: number; comprometidoMesBoletos: number; comprometidoMesPedidos: number; saldoMes: number; cmvRealPct: number; usoLimitePct: number
   limiteTotal: number; compradoTotalMes: number; saldoTotal: number; cmvAtualPct: number
-  resumoCompradores: { nome: string; setor: string | null; limite: number; comprado: number; saldo: number; util: number; status: string }[]
+  resumoCompradores: LinhaComprador[]
   categorias: string[]; months: string[]; projecao: Record<string, number | string>[]; porCategoria: { categoria: string; total: number }[]; comprometidoTotal: number; nPedidos: number
+  historico?: MesHist[]
   boletos?: { count: number; total: number; imobilizadoExcluido: number; importadoEm?: string | null }
 }
 
@@ -27,6 +37,7 @@ const CAT_COLORS = ['#0a2540', '#f5c518', '#197a4a', '#b03022', '#2f5a96', '#d4a
 const fmt = (n: number) => (n < 0 ? '−' : '') + 'R$ ' + Math.abs(n).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const fmtK = (n: number) => { const a = Math.abs(n); return (n < 0 ? '−' : '') + (a >= 1e6 ? `${(a / 1e6).toFixed(1)}M` : a >= 1e3 ? `${(a / 1e3).toFixed(0)}k` : a.toFixed(0)) }
 const pct = (n: number) => `${(n * 100).toFixed(1)}%`
+const chip = (active: boolean, color = C.navy): React.CSSProperties => ({ border: `1px solid ${active ? color : C.line}`, background: active ? color : '#fff', color: active ? '#fff' : C.textSoft, borderRadius: 20, padding: '4px 12px', fontSize: 12, cursor: 'pointer' })
 
 export default function ControleCompras() {
   const [tab, setTab] = useState<Tab>('dashboard')
@@ -60,7 +71,7 @@ export default function ControleCompras() {
           </p>
         </div>
         <div style={{ display: 'flex', gap: 6 }}>
-          {([['dashboard', 'Dashboard'], ['pedidos', 'Pedidos'], ['reposicao', 'Reposição por Giro'], ['matriz', 'Matriz de Fornecedores'], ['config', 'Config']] as [Tab, string][]).map(([k, l]) => (
+          {([['dashboard', 'Dashboard'], ['historico', 'Histórico'], ['pedidos', 'Pedidos'], ['reposicao', 'Reposição por Giro'], ['matriz', 'Matriz de Fornecedores'], ['config', 'Config']] as [Tab, string][]).map(([k, l]) => (
             <button key={k} className={tab === k ? 'btn btn-primary' : 'btn'} onClick={() => setTab(k)}>{l}</button>
           ))}
         </div>
@@ -71,6 +82,7 @@ export default function ControleCompras() {
       ) : (
         <>
           {tab === 'dashboard' && <Dashboard an={an} onReload={load} />}
+          {tab === 'historico' && <Historico an={an} />}
           {tab === 'pedidos' && <Pedidos cfg={cfg} pedidos={pedidos} onChange={load} showToast={showToast} />}
           {tab === 'reposicao' && <ReposicaoPanel an={an} />}
           {tab === 'matriz' && <MatrizFornecedores />}
@@ -161,27 +173,7 @@ function Dashboard({ an, onReload }: { an: Analytics; onReload: () => void }) {
           <div style={{ fontSize: 11, color: C.textMuted, marginBottom: 12 }}>
             Régua de gestão dos compradores: valor cheio do pedido no mês do <b>lançamento</b>. O limite do mês (quadro acima) é pelo <b>vencimento</b> das parcelas.
           </div>
-          <div className="table-wrap">
-            <table>
-              <thead><tr><th style={{ textAlign: 'left' }}>Comprador</th><th style={{ textAlign: 'right' }}>Limite</th><th style={{ textAlign: 'right' }}>Comprado</th><th style={{ minWidth: 120 }}>Utilização</th><th>Status</th></tr></thead>
-              <tbody>
-                {an.resumoCompradores.map(c => (
-                  <tr key={c.nome}>
-                    <td style={{ fontWeight: 600, color: C.navy }}>{c.nome}<div style={{ fontSize: 10, color: C.textMuted }}>{c.setor}</div></td>
-                    <td style={{ textAlign: 'right', fontSize: 12 }}>{fmtK(c.limite)}</td>
-                    <td style={{ textAlign: 'right', fontSize: 12 }}>{fmtK(c.comprado)}</td>
-                    <td>
-                      <div style={{ background: '#eef2f8', borderRadius: 3, height: 16, position: 'relative', overflow: 'hidden' }}>
-                        <div style={{ position: 'absolute', inset: 0, width: `${Math.min(100, c.util * 100)}%`, background: c.util > 1 ? C.red : c.util > 0.9 ? C.amber : C.green }} />
-                        <span style={{ position: 'relative', fontSize: 10, color: C.navy, fontWeight: 600, paddingLeft: 6, lineHeight: '16px' }}>{pct(c.util)}</span>
-                      </div>
-                    </td>
-                    <td style={{ fontSize: 11, whiteSpace: 'nowrap' }}>{c.status}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <TabelaCompradores linhas={an.resumoCompradores} />
         </div>
 
         {/* Comprometido por categoria */}
@@ -198,6 +190,169 @@ function Dashboard({ an, onReload }: { an: Analytics; onReload: () => void }) {
             </BarChart>
           </ResponsiveContainer>
         </div>
+      </div>
+    </>
+  )
+}
+
+function BarraUso({ util }: { util: number }) {
+  return (
+    <div style={{ background: '#eef2f8', borderRadius: 3, height: 16, position: 'relative', overflow: 'hidden' }}>
+      <div style={{ position: 'absolute', inset: 0, width: `${Math.min(100, util * 100)}%`, background: util > 1 ? C.red : util > 0.9 ? C.amber : C.green }} />
+      <span style={{ position: 'relative', fontSize: 10, color: C.navy, fontWeight: 600, paddingLeft: 6, lineHeight: '16px' }}>{pct(util)}</span>
+    </div>
+  )
+}
+
+function TabelaCompradores({ linhas }: { linhas: LinhaComprador[] }) {
+  return (
+    <div className="table-wrap">
+      <table>
+        <thead><tr><th style={{ textAlign: 'left' }}>Comprador</th><th style={{ textAlign: 'right' }}>Limite</th><th style={{ textAlign: 'right' }}>Comprado</th><th style={{ minWidth: 120 }}>Utilização</th><th>Status</th></tr></thead>
+        <tbody>
+          {linhas.map(c => (
+            <tr key={c.nome}>
+              <td style={{ fontWeight: 600, color: C.navy }}>{c.nome}<div style={{ fontSize: 10, color: C.textMuted }}>{c.setor}</div></td>
+              <td style={{ textAlign: 'right', fontSize: 12 }}>{fmtK(c.limite)}</td>
+              <td style={{ textAlign: 'right', fontSize: 12 }}>{fmtK(c.comprado)}</td>
+              <td><BarraUso util={c.util} /></td>
+              <td style={{ fontSize: 11, whiteSpace: 'nowrap' }}>{c.status}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+// ─────────────────────────── HISTÓRICO ───────────────────────────
+// A mesma conta do Dashboard, feita para cada mês (a rota manda em `historico`).
+const faixaMeses = (ym: string | null) => {
+  if (!ym) return '—'
+  const [a, b] = ym.split('…')
+  return b ? `${ymLabel(a)} a ${ymLabel(b)}` : ymLabel(a)
+}
+const baseDoLimite = (h: MesHist) =>
+  !h.base.ym ? 'sem receita na DRE'
+    : h.base.modo === '3m' ? `média da Rec. Líq. de ${faixaMeses(h.base.ym)}`
+    : `Rec. Líq. de ${faixaMeses(h.base.ym)}${h.base.exato ? '' : ' (último mês disponível)'}`
+const corUso = (u: number) => u > 1 ? C.red : u > 0.9 ? C.amber : C.green
+// valor sem o "R$" (a tabela do histórico avisa uma vez que é em reais e cabe numa tela menor)
+const fmtN = (n: number) => (n < 0 ? '−' : '') + Math.abs(n).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+
+function Historico({ an }: { an: Analytics }) {
+  const hist = an.historico ?? []
+  // abre no último mês que já terminou: o mês corrente já está no Dashboard
+  const [mesSel, setMesSel] = useState(() => hist.filter(h => h.encerrado).pop()?.ym ?? an.refYm)
+  const sel = hist.find(h => h.ym === mesSel) ?? hist[hist.length - 1]
+  if (!sel) return (
+    <div className="card"><div className="empty-state">
+      <div className="empty-state-icon">◷</div>
+      <div className="empty-state-title">Sem histórico ainda</div>
+      <div className="empty-state-sub">O histórico começa no primeiro mês com boletos do ERP ou pedidos lançados aqui.</div>
+    </div></div>
+  )
+  const tooltipStyle = { contentStyle: { background: C.navy, border: 'none', borderRadius: 4, fontSize: 12 }, labelStyle: { color: C.yellow, fontWeight: 600 }, itemStyle: { color: '#fff' } }
+  const dados = hist.map(h => ({ ym: h.ym, mes: h.mes, boletos: h.boletos, pedidos: h.pedidos, limite: h.limite }))
+  const rotulo: React.CSSProperties = { fontSize: 10, letterSpacing: '0.08em', textTransform: 'uppercase', color: C.textMuted, fontWeight: 600 }
+  return (
+    <>
+      <div className="card mb-6" style={{ padding: '12px 20px' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+          <span style={rotulo}>Mês</span>
+          {hist.map(h => (
+            <button key={h.ym} style={chip(h.ym === sel.ym, C.gold)} onClick={() => setMesSel(h.ym)}>
+              {h.mes}{h.encerrado ? '' : ' · em andamento'}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="grid-4 mb-6">
+        <Kpi label={`Limite de compras · ${sel.mes}`} value={fmt(sel.limite)}
+          sub={sel.base.ym ? `${pct(an.metaCmvPct)} × ${baseDoLimite(sel)}` : baseDoLimite(sel)} color={C.navy} />
+        <Kpi label={`Comprometido em ${sel.mes}`} value={fmt(sel.comprometido)}
+          sub={`boletos ${fmtK(sel.boletos)} + pedidos ${fmtK(sel.pedidos)}`} color={C.gold} />
+        <Kpi label={sel.encerrado ? `Saldo de ${sel.mes}` : 'Disponível'} value={fmt(sel.saldo)}
+          sub="limite − comprometido" color={sel.saldo >= 0 ? C.green : C.red} />
+        <Kpi label="Uso do limite" value={pct(sel.usoLimitePct)}
+          sub={`CMV ${pct(sel.cmvPct)} · meta ${pct(an.metaCmvPct)}`} color={corUso(sel.usoLimitePct)} />
+      </div>
+
+      <div className="card card-accent-yellow mb-6">
+        <div className="card-header">
+          <div>
+            <div className="card-eyebrow">Histórico de utilização do limite</div>
+            <div className="card-title">Comprometido × limite de compras, mês a mês</div>
+          </div>
+        </div>
+        <p style={{ fontSize: 12, color: C.textMuted, marginBottom: 12, lineHeight: 1.6 }}>
+          É a mesma conta do Dashboard, feita para cada mês: cada barra soma os <b>boletos do ERP</b> e as parcelas dos
+          <b> pedidos lançados aqui</b> que vencem no mês, e a linha tracejada é o limite daquele mês.
+          Nos meses que já terminaram, a conta usa os dados de hoje: o limite sai da receita que a DRE mostra agora, com a
+          meta atual de {pct(an.metaCmvPct)}, e os boletos ficam como estavam no último relatório que cobriu o mês.
+          Clique num mês para ver os números dele.
+        </p>
+        <ResponsiveContainer width="100%" height={300}>
+          <ComposedChart data={dados} margin={{ top: 8, right: 20, left: 8, bottom: 4 }}
+            onClick={e => { const h = hist.find(x => x.mes === e?.activeLabel); if (h) setMesSel(h.ym) }}>
+            <CartesianGrid strokeDasharray="3 3" stroke={C.line} />
+            <XAxis dataKey="mes" tick={{ fontSize: 11, fill: C.textSoft }} stroke={C.line} />
+            <YAxis tick={{ fontSize: 10, fill: C.textSoft }} stroke={C.line} tickFormatter={fmtK} />
+            <Tooltip {...tooltipStyle} formatter={(v: number, n: string) => [fmt(v), n]} />
+            <Legend wrapperStyle={{ fontSize: 10 }} />
+            <Bar dataKey="boletos" name="Boletos do ERP" stackId="h" fill={C.navy}>
+              {dados.map(d => <Cell key={d.ym} fillOpacity={d.ym === sel.ym ? 1 : 0.4} />)}
+            </Bar>
+            <Bar dataKey="pedidos" name="Pedidos lançados" stackId="h" fill={C.yellow} radius={[3, 3, 0, 0]}>
+              {dados.map(d => <Cell key={d.ym} fillOpacity={d.ym === sel.ym ? 1 : 0.4} />)}
+            </Bar>
+            <Line type="linear" dataKey="limite" name="Limite de compras (mês)" stroke={C.red} strokeWidth={2} strokeDasharray="6 4" dot={{ r: 3, fill: C.red }} />
+          </ComposedChart>
+        </ResponsiveContainer>
+        <div className="table-wrap" style={{ marginTop: 14 }}>
+          <table>
+            <thead>
+              <tr>
+                <th style={{ textAlign: 'left' }}>Mês</th>
+                <th style={{ textAlign: 'right' }}>Limite</th>
+                <th style={{ textAlign: 'right' }}>Boletos do ERP</th>
+                <th style={{ textAlign: 'right' }}>Pedidos</th>
+                <th style={{ textAlign: 'right' }}>Comprometido</th>
+                <th style={{ textAlign: 'right' }}>Saldo</th>
+                <th style={{ minWidth: 110 }}>Uso do limite</th>
+                <th style={{ textAlign: 'right' }}>CMV</th>
+              </tr>
+            </thead>
+            <tbody>
+              {hist.slice().reverse().map(h => (
+                <tr key={h.ym} onClick={() => setMesSel(h.ym)} style={{ cursor: 'pointer', background: h.ym === sel.ym ? C.yellow + '26' : undefined }}>
+                  <td style={{ fontWeight: 600, color: C.navy, whiteSpace: 'nowrap' }}>
+                    {h.mes}{!h.encerrado && <span style={{ fontWeight: 400, fontSize: 10, color: C.textMuted }}> · em andamento</span>}
+                  </td>
+                  <td style={{ textAlign: 'right', fontSize: 12, whiteSpace: 'nowrap' }} title={baseDoLimite(h)}>{fmtN(h.limite)}</td>
+                  <td style={{ textAlign: 'right', fontSize: 12, whiteSpace: 'nowrap' }}>{fmtN(h.boletos)}</td>
+                  <td style={{ textAlign: 'right', fontSize: 12, whiteSpace: 'nowrap' }}>{fmtN(h.pedidos)}</td>
+                  <td style={{ textAlign: 'right', fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap' }}>{fmtN(h.comprometido)}</td>
+                  <td style={{ textAlign: 'right', fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap', color: h.saldo >= 0 ? C.green : C.red }}>{fmtN(h.saldo)}</td>
+                  <td><BarraUso util={h.usoLimitePct} /></td>
+                  <td style={{ textAlign: 'right', fontSize: 12, color: h.cmvPct <= an.metaCmvPct ? C.green : C.red }}>{pct(h.cmvPct)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div style={{ fontSize: 11, color: C.textMuted, marginTop: 8 }}>Valores em reais (R$). Passe o mouse no limite para ver de que receita ele saiu.</div>
+      </div>
+
+      <div className="card" style={{ maxWidth: 760 }}>
+        <div className="card-eyebrow">Limite por comprador</div>
+        <div className="card-title" style={{ fontSize: 14, marginBottom: 4 }}>Comprado × limite em {sel.mes}</div>
+        <div style={{ fontSize: 11, color: C.textMuted, marginBottom: 12 }}>
+          Valor cheio dos pedidos lançados no mês, pela data do pedido{sel.compradoTotal ? ` (${fmt(sel.compradoTotal)} no total)` : ''}.
+          O limite de cada comprador é o de hoje: o sistema não guarda o limite que ele tinha antes.
+        </div>
+        <TabelaCompradores linhas={sel.compradores} />
       </div>
     </>
   )
@@ -437,7 +592,6 @@ function ReposicaoPanel({ an }: { an: Analytics }) {
     return next ? { mes: String(next.mes), folga: Number(next.folga) } : null
   })()
 
-  const chip = (active: boolean, color = C.navy): React.CSSProperties => ({ border: `1px solid ${active ? color : C.line}`, background: active ? color : '#fff', color: active ? '#fff' : C.textSoft, borderRadius: 20, padding: '4px 12px', fontSize: 12, cursor: 'pointer' })
   const rows = (rep?.rows ?? []).filter(r =>
     (!statusF || r.status === statusF) && (!classeF || r.classe === classeF) &&
     (!search.trim() || r.nome.toUpperCase().includes(search.trim().toUpperCase()) || r.code.includes(search.trim())))

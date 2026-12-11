@@ -7,6 +7,8 @@
  *  - LIMITE POR MÊS = meta% × RECEITA LÍQUIDA do MÊS ANTERIOR (regra do cliente:
  *    limite de julho = %CMV ideal × Rec. Líq. de junho). Se o mês anterior ainda
  *    não tem receita na DRE, usa o último mês disponível (fallback sinalizado).
+ *  - Histórico (aba Histórico): a mesma conta do mês corrente, para cada mês desde
+ *    o 1º com boleto ou pedido.
  */
 import { prisma } from '@/lib/prisma'
 import { installments, ymKey, ymLabel, monthRange } from '@/lib/compras'
@@ -18,6 +20,9 @@ export const revalidate = 0
 
 const BOLETOS_CAT = 'Boletos a pagar (ERP)'
 const norm = (s: unknown) => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().trim()
+// veículo/equipamento não consome limite de compras
+const ehImobilizado = (operacao: string | null) => norm(operacao).includes('IMOBILIZADO')
+const HISTORICO_MAX_MESES = 24
 const prevYm = (ym: string) => {
   const [y, m] = ym.split('-').map(Number)
   const d = new Date(Date.UTC(y, m - 2, 1))
@@ -57,7 +62,11 @@ export async function GET() {
     if (k >= refYm || mesesDre.status[k] !== 'fechado') return
     recliq.set(k, (recliq.get(k) ?? 0) + (r.line === 'RECEITA' ? r.amount : -r.amount))
   })
-  const latestRecYm = Array.from(recliq.keys()).sort().pop() ?? null
+  // "Último disponível" de um mês = o último mês com receita ANTES dele. Para o
+  // corrente e os futuros é o último fechado; para um mês do histórico, nunca um
+  // mês que veio depois dele.
+  const mesesRec = Array.from(recliq.keys()).sort()
+  const ultimoAntes = (ym: string) => mesesRec.filter(k => k < ym).pop() ?? null
 
   // Limite de um mês (regra do cliente, automática):
   //  · se os 3 meses-calendário ANTERIORES têm receita líquida na DRE → meta% × MÉDIA dos 3;
@@ -70,7 +79,8 @@ export async function GET() {
       return { limite: media * metaCmvPct, baseYm: `${p3}…${p1}`, exato: true, modo: '3m' }
     }
     if (recliq.has(p1)) return { limite: (recliq.get(p1) ?? 0) * metaCmvPct, baseYm: p1, exato: true, modo: '1m' }
-    if (latestRecYm) return { limite: (recliq.get(latestRecYm) ?? 0) * metaCmvPct, baseYm: latestRecYm, exato: false, modo: 'fallback' }
+    const ultimo = ultimoAntes(ym)
+    if (ultimo) return { limite: (recliq.get(ultimo) ?? 0) * metaCmvPct, baseYm: ultimo, exato: false, modo: 'fallback' }
     return { limite: 0, baseYm: null, exato: false, modo: 'fallback' }
   }
 
@@ -83,13 +93,13 @@ export async function GET() {
   pedidos.forEach(p => {
     if (ymKey(p.dataPedido) === refYm) compradoNoMes.set(p.comprador, (compradoNoMes.get(p.comprador) ?? 0) + p.valor)
   })
-  const resumoCompradores = compradores.map(c => {
-    const comprado = compradoNoMes.get(c.nome) ?? 0
+  const linhaComprador = (c: typeof compradores[number], comprado: number) => {
     const saldo = c.limite - comprado
     const util = c.limite > 0 ? comprado / c.limite : 0
     const status = c.limite <= 0 ? '—' : saldo < 0 ? '🔴 Estourado' : util > 0.9 ? '⚠️ Quase no limite' : '✅ OK'
     return { nome: c.nome, setor: c.setor, ativo: c.ativo, limite: c.limite, comprado, saldo, util, status }
-  })
+  }
+  const resumoCompradores = compradores.map(c => linhaComprador(c, compradoNoMes.get(c.nome) ?? 0))
   const limiteTotal = compradores.filter(c => c.ativo).reduce((s, c) => s + c.limite, 0)
   const compradoTotalMes = Array.from(compradoNoMes.values()).reduce((s, v) => s + v, 0)
   const cmvAtualPct = receitaBase > 0 ? compradoTotalMes / receitaBase : 0
@@ -106,7 +116,7 @@ export async function GET() {
   // boletos (exclui imobilizado — veículo/equipamento não consome limite de compras)
   let boletosTotal = 0, boletosImobilizado = 0
   commits.forEach(c => {
-    if (norm(c.operacao).includes('IMOBILIZADO')) { boletosImobilizado += c.valor; return }
+    if (ehImobilizado(c.operacao)) { boletosImobilizado += c.valor; return }
     if (c.dueDate < curStart) return
     if (c.dueDate > maxDue) maxDue = c.dueDate
     bump(ymKey(c.dueDate), BOLETOS_CAT, c.valor)
@@ -162,6 +172,62 @@ export async function GET() {
   const cmvRealPct = receitaBase > 0 ? comprometidoMes / receitaBase : 0
   const usoLimitePct = refLimit.limite > 0 ? comprometidoMes / refLimit.limite : 0
 
+  // ── Histórico de utilização: a mesma conta dos KPIs acima, mês a mês, do 1º mês
+  // com boleto ou pedido até o corrente (no máximo HISTORICO_MAX_MESES). Um mês que
+  // já passou sai com os dados de HOJE: os boletos que venceram nele ficam na base
+  // como estavam no último relatório que cobriu o mês (o import só troca a partir do
+  // 1º vencimento do arquivo); as parcelas são as dos pedidos que ainda não viraram
+  // boleto; e o limite usa a receita que a DRE mostra hoje, com a meta atual.
+  const histBoletos = new Map<string, number>()
+  const histPedidos = new Map<string, number>()
+  const histComprado = new Map<string, Map<string, number>>()
+  let primeiroYm = refYm
+  commits.forEach(c => {
+    if (ehImobilizado(c.operacao)) return
+    const k = ymKey(c.dueDate)
+    if (k > refYm) return
+    histBoletos.set(k, (histBoletos.get(k) ?? 0) + c.valor)
+    if (k < primeiroYm) primeiroYm = k
+  })
+  pedidos.filter(p => p.status !== 'Faturado').forEach(p => {
+    installments(p).forEach(({ due, amount }) => {
+      const k = ymKey(due)
+      if (k > refYm) return
+      histPedidos.set(k, (histPedidos.get(k) ?? 0) + amount)
+      if (k < primeiroYm) primeiroYm = k
+    })
+  })
+  pedidos.forEach(p => {
+    const k = ymKey(p.dataPedido)
+    if (k > refYm) return
+    if (!histComprado.has(k)) histComprado.set(k, new Map())
+    const m = histComprado.get(k)!
+    m.set(p.comprador, (m.get(p.comprador) ?? 0) + p.valor)
+    if (k < primeiroYm) primeiroYm = k
+  })
+  const histMinimo = ymKey(new Date(Date.UTC(curStart.getUTCFullYear(), curStart.getUTCMonth() - (HISTORICO_MAX_MESES - 1), 1)))
+  const histInicio = primeiroYm < histMinimo ? histMinimo : primeiroYm
+  const [hy, hm] = histInicio.split('-').map(Number)
+  const histMeses = (curStart.getUTCFullYear() - hy) * 12 + (curStart.getUTCMonth() + 1 - hm) + 1
+  const historico = monthRange(new Date(Date.UTC(hy, hm - 1, 1)), histMeses).map(ym => {
+    const li = limitInfo(ym)
+    const boletosMes = histBoletos.get(ym) ?? 0
+    const pedidosMes = histPedidos.get(ym) ?? 0
+    const comprometido = boletosMes + pedidosMes
+    const receitaBaseMes = metaCmvPct > 0 ? li.limite / metaCmvPct : 0
+    const comprado = histComprado.get(ym) ?? new Map<string, number>()
+    return {
+      ym, mes: ymLabel(ym), encerrado: ym < refYm,
+      limite: li.limite, receitaBase: receitaBaseMes, base: { ym: li.baseYm, exato: li.exato, modo: li.modo },
+      boletos: boletosMes, pedidos: pedidosMes, comprometido,
+      saldo: li.limite - comprometido,
+      usoLimitePct: li.limite > 0 ? comprometido / li.limite : 0,
+      cmvPct: receitaBaseMes > 0 ? comprometido / receitaBaseMes : 0,
+      compradoTotal: Array.from(comprado.values()).reduce((s, v) => s + v, 0),
+      compradores: compradores.map(c => linhaComprador(c, comprado.get(c.nome) ?? 0)),
+    }
+  })
+
   return NextResponse.json({
     refYm, refLabel: ymLabel(refYm),
     receitaRef: { ym: refLimit.baseYm, value: receitaBase, exato: refLimit.exato, modo: refLimit.modo },
@@ -170,6 +236,7 @@ export async function GET() {
     limiteTotal, compradoTotalMes, saldoTotal: limiteTotal - compradoTotalMes, cmvAtualPct,
     resumoCompradores,
     categorias, months, projecao, porCategoria, comprometidoTotal,
+    historico,
     nPedidos: pedidos.length,
     boletos: {
       count: commits.length, total: boletosTotal, imobilizadoExcluido: boletosImobilizado,
