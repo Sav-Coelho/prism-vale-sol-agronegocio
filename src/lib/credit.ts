@@ -165,7 +165,10 @@ export function aggregateMonthlyRisk(
     // HOJE. Com o fim do mês, o ponto de outubro saía em 31/10, envelhecendo os
     // títulos até lá (alguns "passavam" de 90 dias antes de passar de fato), e
     // divergia do risco ponderado do cartão da mesma tela (60,47% × 59,31%).
-    const fimMes = new Date(now.getFullYear(), now.getMonth() - i + 1, 0)
+    // Fim do mês = último instante do último dia (23:59:59,999), não a 0h dele:
+    // com a 0h, um import feito no último dia do mês ficava fora do ponto
+    // do mês, e os títulos pagos naquele dia contavam como em aberto para sempre.
+    const fimMes = new Date(new Date(now.getFullYear(), now.getMonth() - i + 1, 1).getTime() - 1)
     const snapshot = fimMes > now ? now : fimMes
     const year = fimMes.getFullYear()
     const month = fimMes.getMonth() + 1
